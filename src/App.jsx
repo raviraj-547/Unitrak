@@ -1,4 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
 import { 
   UserCheck, 
   Search, 
@@ -14,57 +17,77 @@ import {
   ChevronRight,
   Loader2,
   RefreshCw,
-  Eye,
-  Sparkles
+  Sparkles,
+  Cloud
 } from 'lucide-react';
 
 /**
- * GOOGLE SCRIPT INTEGRATION (READ-ONLY MODE)
- * Target API: https://script.google.com/macros/s/AKfycbxYp3d4n0y6iUpy-t1GLEbSWoazhIKrzvbshKMSSJGxih8grwTu3zQp9kqBm7wVek6B/exec
+ * GOOGLE SCRIPT INTEGRATION & CLOUD SYNC
+ * Roster API: Google Sheets Web App
+ * Real-time Sync: Cloud Database integration
  */
 const GOOGLE_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxYp3d4n0y6iUpy-t1GLEbSWoazhIKrzvbshKMSSJGxih8grwTu3zQp9kqBm7wVek6B/exec';
 
+// FIREBASE SETUP (Runs outside component to prevent re-initialization)
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
 const App = () => {
+  const [user, setUser] = useState(null);
   const [view, setView] = useState('student'); // 'student' | 'admin'
   const [studentsData, setStudentsData] = useState([]);
   const [attendanceRecords, setAttendanceRecords] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [status, setStatus] = useState({ type: 'info', message: 'Connecting to Live Registry...' });
+  const [status, setStatus] = useState({ type: 'info', message: 'Connecting to Cloud...' });
 
+  // 1. Initialize Authentication
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth Error:", err);
+      }
+    };
+    initAuth();
+    
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // 2. Fetch Roster from Google Sheets
   const fetchStudents = async () => {
     setLoading(true);
-    setStatus({ type: 'info', message: 'Syncing live registry from Google Sheets...' });
+    setStatus({ type: 'info', message: 'Syncing roster from Google Sheets...' });
     try {
       const response = await fetch(GOOGLE_SCRIPT_URL);
       let rawData = await response.json();
-      
-      // Handle cases where the script might wrap data in an object like { data: [...] }
       let data = Array.isArray(rawData) ? rawData : (rawData.data || rawData.records || []);
-
       const uniqueMap = new Map();
 
-      if (!Array.isArray(data)) {
-        throw new Error("Invalid data format: Expected an array.");
-      }
+      if (!Array.isArray(data)) throw new Error("Invalid data format");
 
       data.forEach((item, index) => {
-        // EXACT MAPPING based on the sheet headers
-        // Use registration_id as the absolute source of truth for uniqueness
-        let regId = item.registration_id || item.id || `STU-${index}`;
         let roll = item.roll_number || item.rollNumber || "N/A";
         let name = item.name || item.Name || "Unknown Student";
         let email = item.email || item.Email || "N/A";
         let branch = item.branch || item.Branch || "N/A";
         let college = item.college || item.College || "N/A";
         let year = item.year || item.Year || "N/A";
+        let regId = item.registration_id || item.id || `STU-${index}`;
 
-        // Clean values
         regId = String(regId).trim();
         roll = String(roll).trim();
         name = name ? String(name).trim() : "Unknown Student";
 
-        // Skip header rows if they accidentally get passed through the JSON
         if (regId.toLowerCase() === 'registration_id' || name.toLowerCase() === 'name') return;
 
         const student = {
@@ -74,12 +97,9 @@ const App = () => {
           branch,
           college,
           year,
-          email,
-          // Since it's Read-Only, everyone starts as not checked-in 
-          checkedIn: false 
+          email
         };
 
-        // Key by ROLL NUMBER
         if (roll && roll !== "" && roll !== "N/A") {
           uniqueMap.set(roll, student);
         }
@@ -88,17 +108,12 @@ const App = () => {
       const mapped = Array.from(uniqueMap.values());
       setStudentsData(mapped);
       
-      // If any were marked checked-in by a backend flag, map them (currently all false)
-      setAttendanceRecords(mapped.filter(s => s.checkedIn));
-      
-      if (mapped.length === 0) {
-        setStatus({ type: 'error', message: 'Registry found but appears empty. Check column headers in Excel.' });
-      } else {
-        setStatus({ type: 'info', message: `Sync Complete: ${mapped.length} unique registrations loaded.` });
+      if (mapped.length > 0) {
+        setStatus({ type: 'info', message: `Roster loaded. Real-time sync is active.` });
       }
     } catch (err) {
       console.error(err);
-      setStatus({ type: 'error', message: 'Sync failed. Ensure Web App URL is correct and public.' });
+      setStatus({ type: 'error', message: 'Failed to fetch roster from Sheets.' });
     } finally {
       setLoading(false);
     }
@@ -108,6 +123,25 @@ const App = () => {
     fetchStudents();
   }, []);
 
+  // 3. Listen to Live Attendance Data across all devices
+  useEffect(() => {
+    if (!user) return;
+
+    const attendanceRef = collection(db, 'artifacts', appId, 'public', 'data', 'attendance');
+    const unsubscribe = onSnapshot(attendanceRef, (snapshot) => {
+      const liveRecords = [];
+      snapshot.forEach((doc) => {
+        liveRecords.push(doc.data());
+      });
+      setAttendanceRecords(liveRecords);
+    }, (error) => {
+      console.error("Cloud Sync error:", error);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // Search Filter
   const filteredStudents = useMemo(() => {
     if (!searchQuery) return [];
     return studentsData.filter(s => 
@@ -117,21 +151,32 @@ const App = () => {
     ).slice(0, 5);
   }, [searchQuery, studentsData]);
 
-  const toggleAttendance = (student) => {
-    // READ ONLY LOCAL STATE: marks attendance in the browser memory only using roll number
+  // Handle Mark Present / Absent globally
+  const toggleAttendance = async (student) => {
+    if (!user) {
+      setStatus({ type: 'error', message: 'Not connected to cloud yet. Please wait.'});
+      return;
+    }
+
     const isPresent = attendanceRecords.some(r => r.rollNumber === student.rollNumber);
+    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'attendance', student.rollNumber);
     
-    if (isPresent) {
-      setAttendanceRecords(prev => prev.filter(r => r.rollNumber !== student.rollNumber));
-      setStatus({ type: 'error', message: `Local: ${student.name} removed from session.` });
-    } else {
-      const record = { ...student, timestamp: new Date().toISOString() };
-      setAttendanceRecords(prev => [...prev, record]);
-      setStatus({ type: 'success', message: `Local: ${student.name} marked present.` });
+    try {
+      if (isPresent) {
+        await deleteDoc(docRef); // Removes from everywhere
+        setStatus({ type: 'error', message: `Cloud: ${student.name} marked absent.` });
+      } else {
+        const record = { ...student, timestamp: new Date().toISOString(), markedBy: user.uid };
+        await setDoc(docRef, record); // Pushes to everywhere
+        setStatus({ type: 'success', message: `Cloud: ${student.name} marked present.` });
+      }
+    } catch (err) {
+      console.error(err);
+      setStatus({ type: 'error', message: 'Failed to sync with cloud database.' });
     }
     
     setSearchQuery('');
-    setTimeout(() => setStatus({ type: 'info', message: 'System is in Read-Only Mode (Cloud sync disabled).' }), 3000);
+    setTimeout(() => setStatus({ type: 'info', message: 'Live Cloud Sync Active' }), 3000);
   };
 
   const exportCSV = () => {
@@ -143,7 +188,7 @@ const App = () => {
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Get_Creative_AI_Attendance_${new Date().toISOString().split('T')[0]}.csv`;
+    a.download = `Live_Attendance_${new Date().toISOString().split('T')[0]}.csv`;
     a.click();
   };
 
@@ -156,128 +201,43 @@ const App = () => {
           --bg-hover: #1c1c21;
           --text-primary: #ffffff;
           --text-secondary: #94a3b8;
-          --primary-blue: #8b5cf6; /* Purple for 'Creative AI' theme */
+          --primary-blue: #8b5cf6; 
           --success-green: #10b981;
           --error-red: #f43f5e;
           --border-color: rgba(255, 255, 255, 0.05);
           --font-sans: 'Inter', -apple-system, sans-serif;
         }
 
-        .app-container {
-          min-height: 100vh;
-          background-color: var(--bg-main);
-          color: var(--text-secondary);
-          font-family: var(--font-sans);
-          padding-top: 80px;
-          padding-bottom: 40px;
-        }
-
-        .navbar {
-          position: fixed;
-          top: 0; left: 0; right: 0;
-          height: 72px;
-          background-color: rgba(10, 10, 12, 0.8);
-          backdrop-filter: blur(12px);
-          border-bottom: 1px solid var(--border-color);
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          padding: 0 24px;
-          z-index: 1000;
-        }
-
-        .logo-section {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-          font-weight: 700;
-          font-size: 1.25rem;
-          color: var(--text-primary);
-        }
-
-        .logo-icon {
-          width: 36px; height: 36px;
-          background: linear-gradient(135deg, #8b5cf6, #3b82f6);
-          border-radius: 10px;
-          display: flex; align-items: center; justify-content: center;
-        }
-
-        .view-switcher {
-          background-color: rgba(255, 255, 255, 0.05);
-          padding: 4px; border-radius: 12px; display: flex; gap: 4px;
-        }
-
-        .nav-btn {
-          padding: 8px 16px; border: none; background: transparent;
-          color: var(--text-secondary); font-weight: 600; font-size: 0.875rem;
-          cursor: pointer; border-radius: 8px; transition: all 0.2s ease;
-          display: flex; align-items: center; gap: 8px;
-        }
-
+        .app-container { min-height: 100vh; background-color: var(--bg-main); color: var(--text-secondary); font-family: var(--font-sans); padding-top: 80px; padding-bottom: 40px; }
+        .navbar { position: fixed; top: 0; left: 0; right: 0; height: 72px; background-color: rgba(10, 10, 12, 0.8); backdrop-filter: blur(12px); border-bottom: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; padding: 0 24px; z-index: 1000; }
+        .logo-section { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 1.25rem; color: var(--text-primary); }
+        .logo-icon { width: 36px; height: 36px; background: linear-gradient(135deg, #8b5cf6, #3b82f6); border-radius: 10px; display: flex; align-items: center; justify-content: center; }
+        .view-switcher { background-color: rgba(255, 255, 255, 0.05); padding: 4px; border-radius: 12px; display: flex; gap: 4px; }
+        .nav-btn { padding: 8px 16px; border: none; background: transparent; color: var(--text-secondary); font-weight: 600; font-size: 0.875rem; cursor: pointer; border-radius: 8px; transition: all 0.2s ease; display: flex; align-items: center; gap: 8px; }
         .nav-btn.active { background-color: var(--primary-blue); color: white; }
-
         .main-wrapper { max-width: 1200px; margin: 0 auto; padding: 32px 16px; }
-
         .student-portal { max-width: 600px; margin: 0 auto; animation: slideIn 0.5s ease; }
-
         .header-section { text-align: center; margin-bottom: 32px; }
         .header-section h1 { font-size: 2.5rem; font-weight: 900; color: var(--text-primary); margin-bottom: 8px; }
-
-        .status-bar {
-          display: flex; align-items: center; gap: 12px;
-          padding: 16px 20px; border-radius: 16px; border: 1px solid transparent;
-          margin-bottom: 32px; font-size: 0.875rem; font-weight: 700;
-        }
-
+        .status-bar { display: flex; align-items: center; gap: 12px; padding: 16px 20px; border-radius: 16px; border: 1px solid transparent; margin-bottom: 32px; font-size: 0.875rem; font-weight: 700; }
         .status-info { background: rgba(139, 92, 246, 0.1); border-color: rgba(139, 92, 246, 0.2); color: #a78bfa; }
         .status-success { background: rgba(16, 185, 129, 0.1); border-color: rgba(16, 185, 129, 0.2); color: var(--success-green); }
         .status-error { background: rgba(244, 63, 94, 0.1); border-color: rgba(244, 63, 94, 0.2); color: var(--error-red); }
-
-        .search-container {
-          background-color: var(--bg-card);
-          border: 1px solid var(--border-color);
-          border-radius: 24px; padding: 8px; position: relative; margin-bottom: 24px;
-        }
-
+        .search-container { background-color: var(--bg-card); border: 1px solid var(--border-color); border-radius: 24px; padding: 8px; position: relative; margin-bottom: 24px; }
         .search-input-group { display: flex; align-items: center; padding: 0 16px; }
         .search-icon { color: #64748b; margin-right: 12px; }
-        .search-input {
-          width: 100%; background: transparent; border: none;
-          padding: 18px 0; font-size: 1.125rem; color: white; outline: none;
-        }
-
+        .search-input { width: 100%; background: transparent; border: none; padding: 18px 0; font-size: 1.125rem; color: white; outline: none; }
         .loading-line { position: absolute; bottom: 0; left: 0; height: 2px; width: 100%; background: rgba(139, 92, 246, 0.2); }
-        .loading-line-inner {
-          height: 100%; background: var(--primary-blue); width: 33%;
-          animation: loading 1.5s infinite linear;
-        }
-
+        .loading-line-inner { height: 100%; background: var(--primary-blue); width: 33%; animation: loading 1.5s infinite linear; }
         .results-list { display: flex; flex-direction: column; gap: 12px; }
-
-        .student-item {
-          width: 100%; display: flex; align-items: center; justify-content: space-between;
-          padding: 16px 20px; background-color: var(--bg-card); border: 1px solid var(--border-color);
-          border-radius: 16px; cursor: pointer; transition: all 0.2s ease;
-        }
-
+        .student-item { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; background-color: var(--bg-card); border: 1px solid var(--border-color); border-radius: 16px; cursor: pointer; transition: all 0.2s ease; }
         .student-item:hover { border-color: rgba(139, 92, 246, 0.3); background-color: var(--bg-hover); }
         .student-item.present { background-color: rgba(16, 185, 129, 0.05); border-color: rgba(16, 185, 129, 0.1); }
-
-        .student-avatar {
-          width: 52px; height: 52px; border-radius: 14px;
-          display: flex; align-items: center; justify-content: center; font-weight: 900;
-        }
+        .student-avatar { width: 52px; height: 52px; border-radius: 14px; display: flex; align-items: center; justify-content: center; font-weight: 900; }
         .avatar-blue { background: rgba(139, 92, 246, 0.2); color: #a78bfa; }
         .avatar-green { background: rgba(16, 185, 129, 0.2); color: var(--success-green); }
-
         .student-meta h4 { color: white; margin: 0; display: flex; align-items: center; gap: 8px; }
-
-        .present-tag {
-          font-size: 10px; padding: 2px 8px; background: rgba(16, 185, 129, 0.1);
-          color: var(--success-green); border: 1px solid rgba(16, 185, 129, 0.2);
-          border-radius: 100px; text-transform: uppercase;
-        }
-
+        .present-tag { font-size: 10px; padding: 2px 8px; background: rgba(16, 185, 129, 0.1); color: var(--success-green); border: 1px solid rgba(16, 185, 129, 0.2); border-radius: 100px; text-transform: uppercase; }
         .admin-dashboard { animation: fadeIn 0.7s ease; }
         .bento-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px; margin-bottom: 40px; }
         .stat-card { padding: 40px; border-radius: 24px; position: relative; overflow: hidden; }
@@ -285,40 +245,17 @@ const App = () => {
         .secondary-stat { background-color: var(--bg-card); border: 1px solid var(--border-color); }
         .stat-icon-bg { position: absolute; right: -20px; top: -20px; width: 160px; height: 160px; opacity: 0.1; transform: rotate(15deg); }
         .stat-value { font-size: 4.5rem; font-weight: 900; line-height: 1; margin: 12px 0; }
-
-        .btn-refresh {
-          background: rgba(255,255,255,0.1); border: none; color: white;
-          padding: 8px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 4px;
-          font-size: 0.75rem; font-weight: 700; transition: all 0.2s;
-        }
+        .btn-refresh { background: rgba(255,255,255,0.1); border: none; color: white; padding: 8px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 4px; font-size: 0.75rem; font-weight: 700; transition: all 0.2s; }
         .btn-refresh:hover { background: rgba(255,255,255,0.2); }
-
         .action-card { background-color: var(--bg-card); border: 1px solid var(--border-color); padding: 32px; display: flex; flex-direction: column; gap: 12px; }
-        .btn-action {
-          width: 100%; padding: 16px; border-radius: 16px; border: 1px solid var(--border-color);
-          background: rgba(255, 255, 255, 0.05); color: white; font-weight: 700; cursor: pointer;
-          display: flex; align-items: center; justify-content: center; gap: 12px;
-        }
-
+        .btn-action { width: 100%; padding: 16px; border-radius: 16px; border: 1px solid var(--border-color); background: rgba(255, 255, 255, 0.05); color: white; font-weight: 700; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 12px; }
         .table-section { background-color: var(--bg-card); border: 1px solid var(--border-color); border-radius: 32px; overflow: hidden; }
         .table-header { padding: 32px 40px; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; }
-
         table { width: 100%; border-collapse: collapse; text-align: left; }
         th { padding: 24px 40px; font-size: 0.75rem; text-transform: uppercase; color: var(--text-secondary); background: rgba(255, 255, 255, 0.02); }
         td { padding: 24px 40px; border-bottom: 1px solid var(--border-color); color: var(--text-primary); }
-
         .roll-badge { background: rgba(139, 92, 246, 0.1); color: #a78bfa; padding: 4px 10px; border-radius: 8px; font-family: monospace; font-weight: 700; }
-
-        .read-only-badge {
-            background: rgba(244, 63, 94, 0.1);
-            color: var(--error-red);
-            padding: 4px 12px;
-            border-radius: 6px;
-            font-size: 10px;
-            font-weight: 900;
-            text-transform: uppercase;
-            border: 1px solid rgba(244, 63, 94, 0.2);
-        }
+        .sync-badge { background: rgba(16, 185, 129, 0.1); color: var(--success-green); padding: 4px 12px; border-radius: 6px; font-size: 10px; font-weight: 900; text-transform: uppercase; border: 1px solid rgba(16, 185, 129, 0.2); display: flex; align-items: center; gap: 4px;}
 
         @keyframes loading { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
         @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
@@ -342,12 +279,12 @@ const App = () => {
             <div className="header-section">
               <div style={{display:'flex', justifyContent:'center', alignItems: 'center', gap: '12px', marginBottom: '10px'}}>
                 <button onClick={fetchStudents} className="btn-refresh" disabled={loading}>
-                  <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Sync Data
+                  <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh Roster
                 </button>
-                <span className="read-only-badge">Local Check-in Mode</span>
+                <span className="sync-badge"><Cloud size={12}/> Live Cloud Sync</span>
               </div>
               <h1>Get Creative with AI</h1>
-              <p>Attendance Management System</p>
+              <p>Collaborative Attendance Tracker</p>
             </div>
 
             <div className={`status-bar status-${status.type}`}>
@@ -394,24 +331,23 @@ const App = () => {
                 <Users className="stat-icon-bg" />
                 <p style={{ fontWeight: 800, textTransform: 'uppercase', fontSize: '12px' }}>Present Today</p>
                 <h3 className="stat-value">{attendanceRecords.length}</h3>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px', opacity: 0.8 }}><CheckCircle2 size={16} /> Local session check-ins</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px', opacity: 0.8 }}><Cloud size={16} /> Shared across all devices</div>
               </div>
               <div className="stat-card secondary-stat">
                 <p style={{ fontWeight: 800, textTransform: 'uppercase', fontSize: '12px' }}>Registered Students</p>
                 <h3 className="stat-value" style={{ color: 'white' }}>{studentsData.length}</h3>
-                <p style={{ fontSize: '14px', color: '#475569' }}>Total records in Google Sheet</p>
+                <p style={{ fontSize: '14px', color: '#475569' }}>Total records fetched from API</p>
               </div>
               <div className="stat-card action-card">
-                <button onClick={exportCSV} className="btn-action"><Download size={20} /> Download List</button>
-                <button onClick={fetchStudents} className="btn-action" disabled={loading}><RefreshCw size={20} className={loading ? 'animate-spin' : ''} /> Refresh Registry</button>
+                <button onClick={exportCSV} className="btn-action"><Download size={20} /> Download Log</button>
               </div>
             </div>
 
             <div className="table-section">
               <div className="table-header">
                 <div>
-                  <h2 style={{ fontSize: '1.5rem', fontWeight: 800, color: 'white' }}>Registry Feed</h2>
-                  <p style={{ fontSize: '14px', fontWeight: 600 }}>Get Creative with AI</p>
+                  <h2 style={{ fontSize: '1.5rem', fontWeight: 800, color: 'white' }}>Live Feed</h2>
+                  <p style={{ fontSize: '14px', fontWeight: 600 }}>Real-time collaborative updates</p>
                 </div>
                 <div style={{ background: 'rgba(139,92,246,0.1)', color: '#a78bfa', padding: '10px 20px', borderRadius: '12px', fontWeight: 700 }}>
                   <Calendar size={18} style={{ marginRight: '8px', verticalAlign: 'middle' }} /> {new Date().toDateString()}
@@ -428,30 +364,33 @@ const App = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {studentsData.length > 0 ? studentsData.slice().map(record => (
-                      <tr key={record.rollNumber}>
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                            <div style={{ width: '40px', height: '40px', borderRadius: '12px', background: 'rgba(139, 92, 246, 0.1)', color: '#a78bfa', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}>{record.name.charAt(0)}</div>
-                            <div>
-                              <div style={{ fontWeight: 800, color: 'white' }}>{record.name}</div>
-                              <div style={{ fontSize: '10px', fontWeight: 700, opacity: 0.5 }}>{record.college}</div>
+                    {studentsData.length > 0 ? studentsData.slice().map(record => {
+                      const isPresent = attendanceRecords.some(r => r.rollNumber === record.rollNumber);
+                      return (
+                        <tr key={record.rollNumber}>
+                          <td>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+                              <div style={{ width: '40px', height: '40px', borderRadius: '12px', background: 'rgba(139, 92, 246, 0.1)', color: '#a78bfa', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}>{record.name.charAt(0)}</div>
+                              <div>
+                                <div style={{ fontWeight: 800, color: 'white' }}>{record.name}</div>
+                                <div style={{ fontSize: '10px', fontWeight: 700, opacity: 0.5 }}>{record.college}</div>
+                              </div>
                             </div>
-                          </div>
-                        </td>
-                        <td><span className="roll-badge">{record.rollNumber}</span></td>
-                        <td>
-                          <div style={{ fontWeight: 700 }}>{record.branch}</div>
-                          <div style={{ fontSize: '12px', opacity: 0.5 }}>{record.year}</div>
-                        </td>
-                        <td>
-                          {attendanceRecords.some(r => r.rollNumber === record.rollNumber) ? 
-                            <span style={{ color: '#10b981', fontWeight: 800, textTransform: 'uppercase', fontSize: '10px' }}>Marked Present</span> : 
-                            <span style={{ color: '#475569', fontWeight: 800, textTransform: 'uppercase', fontSize: '10px' }}>Not Marked</span>
-                          }
-                        </td>
-                      </tr>
-                    )) : (
+                          </td>
+                          <td><span className="roll-badge">{record.rollNumber}</span></td>
+                          <td>
+                            <div style={{ fontWeight: 700 }}>{record.branch}</div>
+                            <div style={{ fontSize: '12px', opacity: 0.5 }}>{record.year}</div>
+                          </td>
+                          <td>
+                            {isPresent ? 
+                              <span style={{ color: '#10b981', fontWeight: 800, textTransform: 'uppercase', fontSize: '10px', display: 'flex', alignItems:'center', gap: '4px' }}><CheckCircle2 size={12}/> Present</span> : 
+                              <span style={{ color: '#475569', fontWeight: 800, textTransform: 'uppercase', fontSize: '10px' }}>Not Marked</span>
+                            }
+                          </td>
+                        </tr>
+                      );
+                    }) : (
                       <tr>
                         <td colSpan="4" style={{ padding: '100px 0', textAlign: 'center', fontWeight: 800 }}>{loading ? <Loader2 size={32} className="animate-spin mx-auto opacity-20" /> : "The database appears to be empty."}</td>
                       </tr>
